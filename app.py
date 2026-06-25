@@ -20,9 +20,10 @@ standard_leg_costs = {
 LEAM_COLOUR   = "DE9D9B"
 CAMPUS_COLOUR = "AAC0F0"
 
-# ── Core functions (unchanged from notebook) ─────────────────────────────────
+# ── Core functions ────────────────────────────────────────────────────────────
 
-def prepare_transport_data(data_csv):
+def load_and_validate(data_csv):
+    """Load CSV and validate columns only — no volunteer injection."""
     df = pd.read_csv(data_csv)
     df = df.dropna(subset=['Name'])
     df['Capacity'] = df['Capacity'].astype(int)
@@ -32,23 +33,49 @@ def prepare_transport_data(data_csv):
     if not required.issubset(df.columns):
         raise ValueError(f"CSV missing columns: {required - set(df.columns)}")
 
+    return df
+
+
+def inject_volunteers(df):
+    """Add volunteer drivers if capacity is short, placed at the location with most unmet demand."""
     total_people = len(df)
     total_capacity = df['Capacity'].sum()
 
+    num_volunteers = 0
     if total_capacity < total_people:
         shortfall = total_people - total_capacity
         num_volunteers = math.ceil(shortfall / 4.0)
 
+        # Place volunteers where non-driver demand is highest
+        non_drivers = df[df['Capacity'] == 0]
+        leam_demand  = (non_drivers['Pickup location'] == 'Leamington Spa').sum()
+        campus_demand = (non_drivers['Pickup location'] == 'Campus').sum()
+        vol_location = 'Leamington Spa' if leam_demand >= campus_demand else 'Campus'
+
         volunteer_rows = [{
             'Name': f'Volunteer Driver {k+1}',
-            'Pickup location': 'Leamington Spa',
-            'Dropoff location': 'Leamington Spa',
+            'Pickup location': vol_location,
+            'Dropoff location': vol_location,
             'Capacity': 5
         } for k in range(num_volunteers)]
 
         df = pd.concat([df, pd.DataFrame(volunteer_rows)], ignore_index=True)
 
+    return df, num_volunteers
+
+
+def prepare_transport_data(data_csv):
+    """Full pipeline: load, validate, inject volunteers. Used by notebook."""
+    df = load_and_validate(data_csv)
+    df, _ = inject_volunteers(df)
     return df
+
+
+def actual_pickup_location(preferred_location, pick_detour):
+    """The location a driver actually collects from, accounting for detours."""
+    if pick_detour:
+        return 'Campus' if preferred_location == 'Leamington Spa' else 'Leamington Spa'
+    return preferred_location
 
 
 def solve_transport_model(df, leg_costs=standard_leg_costs):
@@ -107,7 +134,7 @@ def solve_transport_model(df, leg_costs=standard_leg_costs):
 
 
 def build_excel_bytes(result_df, df_source):
-    loc_lookup = df_source.set_index("Name")["Pickup location"].to_dict()
+    pref_lookup = df_source.set_index("Name")["Pickup location"].to_dict()
 
     wb = Workbook()
     ws = wb.active
@@ -120,8 +147,10 @@ def build_excel_bytes(result_df, df_source):
         driver_name = row["Driver"]
         passengers = [p.strip() for p in row["Passengers"].split(",")] if row["Passengers"] else []
 
-        pickup = loc_lookup.get(driver_name, "Unknown")
-        fill_hex = LEAM_COLOUR if pickup == "Leamington Spa" else CAMPUS_COLOUR
+        # Colour by actual pickup location, not preferred
+        pref = pref_lookup.get(driver_name, "Unknown")
+        actual = actual_pickup_location(pref, row["Pick Detour"])
+        fill_hex = LEAM_COLOUR if actual == "Leamington Spa" else CAMPUS_COLOUR
 
         cell = ws.cell(row=current_row, column=1, value=driver_name)
         cell.fill = PatternFill("solid", start_color=fill_hex)
@@ -151,24 +180,32 @@ uploaded_file = st.file_uploader("Upload CSV", type="csv")
 
 if uploaded_file:
     try:
-        df = prepare_transport_data(uploaded_file)
+        # Load real data only for stats
+        df_raw = load_and_validate(uploaded_file)
 
-        leam_count  = (df['Pickup location'] == 'Leamington Spa').sum()
-        campus_count = (df['Pickup location'] == 'Campus').sum()
-        drivers_count = (df['Capacity'] > 0).sum()
+        leam_count   = (df_raw['Pickup location'] == 'Leamington Spa').sum()
+        campus_count = (df_raw['Pickup location'] == 'Campus').sum()
+        drivers_count = (df_raw['Capacity'] > 0).sum()
+        total_capacity = int(df_raw['Capacity'].sum())
+        total_people = len(df_raw)
 
         col1, col2, col3 = st.columns(3)
-        col1.metric("Total members", len(df))
+        col1.metric("Total members", total_people)
         col2.metric("Drivers", int(drivers_count))
-        col3.metric("Total capacity", int(df['Capacity'].sum()))
+        col3.metric("Total capacity", total_capacity)
 
         col4, col5 = st.columns(2)
-        col4.metric("From Leamington Spa", int(leam_count),
-                    delta=None, delta_color="off",
-                    help="Leamington Spa pickups")
-        col5.metric("From Campus", int(campus_count),
-                    delta=None, delta_color="off",
-                    help="Campus pickups")
+        col4.metric("From Leamington Spa", int(leam_count))
+        col5.metric("From Campus", int(campus_count))
+
+        # Warn if volunteers needed
+        if total_capacity < total_people:
+            shortfall = total_people - total_capacity
+            num_vol = math.ceil(shortfall / 4.0)
+            st.warning(f"Capacity shortfall of {shortfall} — {num_vol} additional volunteer driver(s) will be added.")
+
+        # Now inject volunteers for solving
+        df, _ = inject_volunteers(df_raw)
 
         st.divider()
 
@@ -182,11 +219,15 @@ if uploaded_file:
                 st.success(f"Optimal solution found — total cost £{total_cost:.2f}")
 
                 st.subheader("Rota")
+                pref_lookup = df.set_index("Name")["Pickup location"].to_dict()
+
                 for _, row in result_df.iterrows():
                     driver = row["Driver"]
                     passengers = [p.strip() for p in row["Passengers"].split(",")] if row["Passengers"] else []
-                    pickup = df.set_index("Name")["Pickup location"].get(driver, "Unknown")
-                    colour = "#DE9D9B" if pickup == "Leamington Spa" else "#AAC0F0"
+
+                    pref = pref_lookup.get(driver, "Unknown")
+                    actual = actual_pickup_location(pref, row["Pick Detour"])
+                    colour = "#DE9D9B" if actual == "Leamington Spa" else "#AAC0F0"
 
                     st.markdown(
                         f'<div style="background:{colour};padding:6px 10px;border-radius:4px;'
