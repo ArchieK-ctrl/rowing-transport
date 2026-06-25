@@ -33,7 +33,6 @@ def load_and_validate(data_csv):
     if not required.issubset(df.columns):
         raise ValueError(f"CSV missing columns: {required - set(df.columns)}")
 
-    # Add a Type column to differentiate regular rowers from volunteers
     df['Type'] = 'Regular'
     return df
 
@@ -49,18 +48,16 @@ def inject_volunteers(df):
 
         vol_rows = []
         for k in range(num_volunteers):
-            # Outbound only volunteers (they don't need a ride back)
             vol_rows.append({
                 'Name': f'Volunteer Out {k+1}',
                 'Pickup location': 'Leamington Spa',
-                'Dropoff location': 'Leamington Spa', # Unused inbound
+                'Dropoff location': 'Leamington Spa',
                 'Capacity': 5,
                 'Type': 'VolOut'
             })
-            # Inbound only volunteers (they don't need a ride there)
             vol_rows.append({
                 'Name': f'Volunteer In {k+1}',
-                'Pickup location': 'Leamington Spa', # Unused outbound
+                'Pickup location': 'Leamington Spa',
                 'Dropoff location': 'Leamington Spa',
                 'Capacity': 5,
                 'Type': 'VolIn'
@@ -76,8 +73,19 @@ def actual_location(preferred_location, detour):
         return 'Campus' if preferred_location == 'Leamington Spa' else 'Leamington Spa'
     return preferred_location
 
+def get_route_string(pref_loc, detour, direction):
+    """Builds the full textual route a driver will take based on direction and detour status."""
+    if pref_loc not in ["Leamington Spa", "Campus"]:
+        return "Unknown Route"
+
+    other_loc = "Campus" if pref_loc == "Leamington Spa" else "Leamington Spa"
+
+    if direction == "out":
+        return f"{pref_loc} → {other_loc} → Boathouse" if detour else f"{pref_loc} → Boathouse"
+    else:
+        return f"Boathouse → {other_loc} → {pref_loc}" if detour else f"Boathouse → {pref_loc}"
+
 def solve_transport_model(df, leg_costs=standard_leg_costs):
-    # Segregate people and drivers based on directionality
     reg_people = df[df['Type'] == 'Regular'].index.tolist()
     reg_drivers = df[(df['Capacity'] > 0) & (df['Type'] == 'Regular')].index.tolist()
 
@@ -90,21 +98,16 @@ def solve_transport_model(df, leg_costs=standard_leg_costs):
     def get_other_loc(loc):
         return 'Campus' if loc == 'Leamington Spa' else 'Leamington Spa'
 
-    # Joint model handles both legs at once
     model = LpProblem("RowingTransport_InOut", LpMinimize)
 
-    # Variables for assignments
     x_out = LpVariable.dicts("out", ((i, j) for i in people_out for j in drivers_out), cat='Binary')
     x_in = LpVariable.dicts("in", ((i, j) for i in people_in for j in drivers_in), cat='Binary')
 
-    # Detour variables
     detour_out = LpVariable.dicts("detour_out", drivers_out, cat='Binary')
     detour_in = LpVariable.dicts("detour_in", drivers_in, cat='Binary')
 
-    # Reward variable to encourage keeping rowers in the same car both ways
     same_car = LpVariable.dicts("same_car", ((i, j) for i in reg_people for j in reg_drivers), cat='Binary')
 
-    # 1. Objective function: Minimize total cost minus a tiny bonus for keeping same passengers
     total_cost_out = 0
     for j in drivers_out:
         pref_pick = df.loc[j, 'Pickup location']
@@ -121,41 +124,34 @@ def solve_transport_model(df, leg_costs=standard_leg_costs):
         det_cost = leg_costs[('Boathouse', other_drop)] + leg_costs[(other_drop, pref_drop)] - base_cost
         total_cost_in += base_cost * x_in[j, j] + det_cost * detour_in[j]
 
-    # The bonus (£0.01) is small enough not to cause unnecessary detours, 
-    # but large enough to break assignment ties by keeping people together.
     same_car_bonus = 0.01 * lpSum(same_car[i, j] for i in reg_people for j in reg_drivers)
 
     model += (total_cost_out + total_cost_in - same_car_bonus)
 
-    # 2. Constraints: Everyone must have exactly one assignment per direction
     for i in people_out: model += lpSum([x_out[i, j] for j in drivers_out]) == 1
     for i in people_in: model += lpSum([x_in[i, j] for j in drivers_in]) == 1
 
-    # 3. Cars cannot be abandoned: If a regular driver drives outbound, they must drive inbound
     for j in reg_drivers:
         model += x_out[j, j] == x_in[j, j]
 
-    # 4. Outbound Capacity & Detours
     for j in drivers_out:
         model += lpSum([x_out[i, j] for i in people_out]) <= int(df.loc[j, 'Capacity']) * x_out[j, j]
         model += detour_out[j] <= x_out[j, j]
-        if df.loc[j, 'Type'] == 'VolOut': model += x_out[j, j] == 1  # VolOut MUST drive
+        if df.loc[j, 'Type'] == 'VolOut': model += x_out[j, j] == 1 
 
         for i in people_out:
             if df.loc[i, 'Pickup location'] != df.loc[j, 'Pickup location']:
                 model += detour_out[j] >= x_out[i, j]
 
-    # 5. Inbound Capacity & Detours
     for j in drivers_in:
         model += lpSum([x_in[i, j] for i in people_in]) <= int(df.loc[j, 'Capacity']) * x_in[j, j]
         model += detour_in[j] <= x_in[j, j]
-        if df.loc[j, 'Type'] == 'VolIn': model += x_in[j, j] == 1  # VolIn MUST drive
+        if df.loc[j, 'Type'] == 'VolIn': model += x_in[j, j] == 1 
 
         for i in people_in:
             if df.loc[i, 'Dropoff location'] != df.loc[j, 'Dropoff location']:
                 model += detour_in[j] >= x_in[i, j]
 
-    # 6. Track same-car matching to apply the bonus
     for i in reg_people:
         for j in reg_drivers:
             model += same_car[i, j] <= x_out[i, j]
@@ -216,7 +212,6 @@ def build_excel_bytes(res_out_df, res_in_df, df_source):
                 current_row += 1
             current_row += 1
 
-    # Generate Two independent sheets inside the Excel Document
     ws_out = wb.active
     ws_out.title = "Outbound Rota"
     fill_sheet(ws_out, res_out_df, pref_pick_lookup)
@@ -233,28 +228,36 @@ def build_excel_bytes(res_out_df, res_in_df, df_source):
 
 def render_rota(res_df, df_source, direction):
     pref_lookup = df_source.set_index("Name")["Pickup location" if direction == "out" else "Dropoff location"].to_dict()
+    
     for _, row in res_df.iterrows():
         driver = row["Driver"]
         passengers = [p.strip() for p in row["Passengers"].split(",")] if row["Passengers"] else []
+        detour = row["Detour"]
 
         pref = pref_lookup.get(driver, "Unknown")
-        actual = actual_location(pref, row["Detour"])
+        actual = actual_location(pref, detour)
         colour = "#DE9D9B" if actual == "Leamington Spa" else "#AAC0F0"
+        
+        # Calculate the textual route string
+        route_str = get_route_string(pref, detour, direction)
 
+        # Updated HTML to include the route below the driver's name
         st.markdown(
-            f'<div style="background:{colour};padding:6px 10px;border-radius:4px;'
-            f'font-weight:bold;margin-bottom:2px;">{driver}</div>',
+            f'<div style="background:{colour};padding:8px 10px;border-radius:4px;margin-bottom:4px;">'
+            f'<div style="font-weight:bold;">{driver}</div>'
+            f'<div style="font-size:12px; opacity:0.85; margin-top:3px;">🛣️ {route_str}</div>'
+            f'</div>',
             unsafe_allow_html=True
         )
         for pax in passengers:
             st.markdown(
-                f'<div style="padding:4px 10px;margin-bottom:2px;">{pax}</div>',
+                f'<div style="padding:2px 10px;margin-bottom:2px;">{pax}</div>',
                 unsafe_allow_html=True
             )
         st.markdown("<div style='margin-bottom:12px'></div>", unsafe_allow_html=True)
 
 
-st.set_page_config(page_title="Rowing Transport Solver", page_icon="🚣", layout="wide") # Added 'wide' layout 
+st.set_page_config(page_title="Rowing Transport Solver", page_icon="🚣", layout="wide")
 
 st.title("Rowing Transport Solver")
 st.markdown("Upload the session CSV to generate an optimised two-way car rota.")
@@ -304,7 +307,6 @@ if uploaded_file:
             else:
                 st.success(f"Optimal solution found — total return cost £{total_cost:.2f}")
 
-                # ── Output two columns for the split rotas
                 rota_col1, rota_col2 = st.columns(2)
 
                 with rota_col1:
@@ -315,7 +317,6 @@ if uploaded_file:
                     st.subheader("Inbound (To Home)")
                     render_rota(res_in_df, df, "in")
 
-                # Handle multi-sheet Excel Generation
                 excel_bytes = build_excel_bytes(res_out_df, res_in_df, df)
                 st.download_button(
                     label="Download 2-Way Excel rota",
