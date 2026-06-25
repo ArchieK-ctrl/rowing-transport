@@ -46,16 +46,10 @@ def inject_volunteers(df):
         shortfall = total_people - total_capacity
         num_volunteers = math.ceil(shortfall / 4.0)
 
-        # Place volunteers where non-driver demand is highest
-        non_drivers = df[df['Capacity'] == 0]
-        leam_demand  = (non_drivers['Pickup location'] == 'Leamington Spa').sum()
-        campus_demand = (non_drivers['Pickup location'] == 'Campus').sum()
-        vol_location = 'Leamington Spa' if leam_demand >= campus_demand else 'Campus'
-
         volunteer_rows = [{
             'Name': f'Volunteer Driver {k+1}',
-            'Pickup location': vol_location,
-            'Dropoff location': vol_location,
+            'Pickup location': 'Leamington Spa',
+            'Dropoff location': 'Leamington Spa',
             'Capacity': 5
         } for k in range(num_volunteers)]
 
@@ -189,14 +183,20 @@ if uploaded_file:
         total_capacity = int(df_raw['Capacity'].sum())
         total_people = len(df_raw)
 
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Total members", total_people)
-        col2.metric("Drivers", int(drivers_count))
-        col3.metric("Total capacity", total_capacity)
+        def stat_box(label, value):
+            return (f'<div style="background:#f0f2f6;border-radius:6px;padding:12px 16px;text-align:center;">'
+                    f'<div style="font-size:13px;color:#555;margin-bottom:4px;">{label}</div>'
+                    f'<div style="font-size:24px;font-weight:600;">{value}</div></div>')
 
+        col1, col2, col3 = st.columns(3)
+        col1.markdown(stat_box("Total members", total_people), unsafe_allow_html=True)
+        col2.markdown(stat_box("Drivers", int(drivers_count)), unsafe_allow_html=True)
+        col3.markdown(stat_box("Total capacity", total_capacity), unsafe_allow_html=True)
+
+        st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
         col4, col5 = st.columns(2)
-        col4.metric("From Leamington Spa", int(leam_count))
-        col5.metric("From Campus", int(campus_count))
+        col4.markdown(stat_box("From Leamington Spa", int(leam_count)), unsafe_allow_html=True)
+        col5.markdown(stat_box("From Campus", int(campus_count)), unsafe_allow_html=True)
 
         # Warn if volunteers needed
         if total_capacity < total_people:
@@ -248,6 +248,21 @@ if uploaded_file:
                     file_name="transport_rota.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
+
+                st.divider()
+                st.markdown(
+                    '<div style="display:flex;gap:16px;align-items:center;margin-bottom:8px;">'
+                    '<div style="display:flex;align-items:center;gap:6px;">'
+                    '<div style="width:16px;height:16px;border-radius:3px;background:#DE9D9B;"></div>'
+                    '<span style="font-size:13px;">Leamington Spa pickup</span></div>'
+                    '<div style="display:flex;align-items:center;gap:6px;">'
+                    '<div style="width:16px;height:16px;border-radius:3px;background:#AAC0F0;"></div>'
+                    '<span style="font-size:13px;">Campus pickup</span></div>'
+                    '</div>',
+                    unsafe_allow_html=True
+                )
+                if any(row["Driver"].startswith("Volunteer Driver") for _, row in result_df.iterrows()):
+                    st.caption("Volunteer drivers are assumed to travel from Leamington Spa for cost purposes. Their colour reflects the actual pickup location assigned by the optimiser.")
 
     except Exception as e:
         st.error(f"Error: {e}")
